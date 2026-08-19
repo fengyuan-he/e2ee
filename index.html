@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>端到端加密通话</title>
+<script src="https://unpkg.com/openpgp@5.11.1/dist/openpgp.min.js"
+  onerror="this.onerror=null;var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/openpgp@5.11.1/dist/openpgp.min.js';s.onerror=function(){window.__openpgpLoadFailed=true;};document.head.appendChild(s);"></script>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --line:#262b36; --text:#e8eaf0;
+    --muted:#8a90a2; --accent:#5cc9f5; --accent2:#7d5cf5; --ok:#4fd18b; --err:#f5615c;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; min-height:100vh; background:radial-gradient(circle at 20% 0%, #1a1f2b, var(--bg) 60%);
+    color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
+    display:flex; align-items:flex-start; justify-content:center; padding:40px 16px;
+  }
+  .card{
+    width:100%; max-width:560px; background:var(--panel); border:1px solid var(--line);
+    border-radius:16px; padding:28px 26px; box-shadow:0 20px 60px rgba(0,0,0,.4);
+  }
+  h1{font-size:19px; margin:0 0 4px; letter-spacing:.2px}
+  .sub{color:var(--muted); font-size:13px; margin:0 0 22px; line-height:1.5}
+  .stage-badge{
+    display:inline-block; font-size:11px; color:var(--accent); background:rgba(92,201,245,.1);
+    border:1px solid rgba(92,201,245,.3); padding:2px 8px; border-radius:20px; margin-bottom:10px;
+  }
+  textarea, input[type=text]{
+    width:100%; background:#0c0e13; border:1px solid var(--line); color:var(--text);
+    border-radius:10px; padding:12px 14px; font-size:14px; font-family:inherit; resize:vertical;
+    outline:none; transition:border-color .15s;
+  }
+  textarea:focus, input[type=text]:focus{border-color:var(--accent)}
+  button{
+    background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#0b0c10; border:none;
+    font-weight:600; font-size:14px; padding:11px 18px; border-radius:10px; cursor:pointer;
+    margin-top:12px; transition:opacity .15s;
+  }
+  button:disabled{opacity:.5; cursor:not-allowed}
+  button:hover:not(:disabled){opacity:.9}
+  .msg{
+    background:#0c0e13; border:1px solid var(--line); border-radius:12px; padding:14px 16px;
+    margin:10px 0; font-size:14px;
+  }
+  .msg-text{line-height:1.6; white-space:pre-wrap; word-break:break-word}
+  .msg.mine{border-color:rgba(92,201,245,.35)}
+  .msg .meta{font-size:11px; color:var(--muted); margin-bottom:6px}
+  .link-box{
+    margin-top:18px; padding:16px; border-radius:12px; background:rgba(79,209,139,.08);
+    border:1px solid rgba(79,209,139,.3);
+  }
+  .link-box a{color:var(--ok); font-weight:600; text-decoration:none; word-break:break-all}
+  .link-box a:hover{text-decoration:underline}
+  .link-actions{display:flex; align-items:center; gap:10px; margin-top:10px}
+  .copy-btn{
+    margin:0; padding:7px 14px; font-size:12px; background:transparent;
+    color:var(--ok); border:1px solid rgba(79,209,139,.4); border-radius:8px; font-weight:600;
+  }
+  .copy-btn:hover{background:rgba(79,209,139,.12)}
+  .copy-ok{font-size:12px; color:var(--ok)}
+  .home-link{margin-top:22px; padding-top:16px; border-top:1px solid var(--line); text-align:center}
+  .home-link a{color:var(--muted); font-size:13px; text-decoration:none}
+  .home-link a:hover{color:var(--accent); text-decoration:underline}
+  .hint{color:var(--muted); font-size:12px; margin-top:6px}
+  .error{color:var(--err); font-size:13px; margin-top:10px}
+  .loading{color:var(--muted); font-size:13px}
+  .spinner{
+    display:inline-block; width:14px; height:14px; border:2px solid var(--line);
+    border-top-color:var(--accent); border-radius:50%; animation:spin .7s linear infinite;
+    vertical-align:middle; margin-right:8px;
+  }
+  @keyframes spin{to{transform:rotate(360deg)}}
+  code.small{font-size:11px; color:var(--muted); word-break:break-all}
+</style>
+</head>
+<body>
+<div class="card" id="app">
+  <div class="loading"><span class="spinner"></span>正在初始化…</div>
+</div>
+
+<script>
+"use strict";
+
+/* ---------- 工具函数 ---------- */
+function bytesToB64url(bytes){
+  let bin = "";
+  for (let i=0;i<bytes.length;i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+}
+function b64urlToBytes(str){
+  str = str.replace(/-/g,"+").replace(/_/g,"/");
+  while (str.length % 4) str += "=";
+  const bin = atob(str);
+  const bytes = new Uint8Array(bin.length);
+  for (let i=0;i<bin.length;i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+function bytesToB64(bytes){ return bytesToB64url(bytes); } // 本地存储也用同一套即可
+function b64ToBytes(str){ return b64urlToBytes(str); }
+
+async function sha256hex(bytes){
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest)).map(b=>b.toString(16).padStart(2,"0")).join("");
+}
+
+/* ---------- AES-GCM 对称加解密 ---------- */
+async function symEncrypt(rawKey, plaintext){
+  const key = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({name:"AES-GCM", iv}, key, new TextEncoder().encode(plaintext));
+  const combined = new Uint8Array(iv.length + ct.byteLength);
+  combined.set(iv,0); combined.set(new Uint8Array(ct), iv.length);
+  return combined;
+}
+async function symDecrypt(rawKey, combined){
+  const iv = combined.slice(0,12);
+  const ct = combined.slice(12);
+  const key = await crypto.subtle.importKey("raw", rawKey, "AES-GCM", false, ["decrypt"]);
+  const pt = await crypto.subtle.decrypt({name:"AES-GCM", iv}, key, ct);
+  return new TextDecoder().decode(pt);
+}
+
+/* ---------- OpenPGP 封装 ---------- */
+async function generateKeyPair(){
+  const {privateKey, publicKey} = await openpgp.generateKey({
+    type: "ecc", curve: "curve25519",
+    userIDs: [{name: "anon"}],
+    format: "binary"
+  });
+  return {privateKey: new Uint8Array(privateKey), publicKey: new Uint8Array(publicKey)};
+}
+async function pgpEncryptBytes(pubKeyBytes, dataBytes){
+  const pubKey = await openpgp.readKey({binaryKey: pubKeyBytes});
+  const message = await openpgp.createMessage({binary: dataBytes});
+  const encrypted = await openpgp.encrypt({message, encryptionKeys: pubKey, format:"binary"});
+  return new Uint8Array(encrypted);
+}
+async function pgpDecryptBytes(privKeyBytes, encBytes){
+  const privKey = await openpgp.readPrivateKey({binaryKey: privKeyBytes});
+  const message = await openpgp.readMessage({binaryMessage: encBytes});
+  const {data} = await openpgp.decrypt({message, decryptionKeys: privKey, format:"binary"});
+  return new Uint8Array(data);
+}
+
+/* ---------- 本地存储 ---------- */
+function savePrivateKey(pubHash, privBytes){
+  localStorage.setItem("pgp_priv_"+pubHash, bytesToB64(privBytes));
+}
+function loadPrivateKey(pubHash){
+  const v = localStorage.getItem("pgp_priv_"+pubHash);
+  return v ? b64ToBytes(v) : null;
+}
+function saveSymKey(keyHash, rawKey){
+  localStorage.setItem("sym_"+keyHash, bytesToB64(rawKey));
+}
+function loadSymKey(keyHash){
+  const v = localStorage.getItem("sym_"+keyHash);
+  return v ? b64ToBytes(v) : null;
+}
+/* 注意：历史消息不做任何持久化存储。localStorage 只保存密钥（私钥 / 对称密钥），
+   不保存任何已解密的明文。每次打开页面只展示"这条链接对应的这一条消息"，
+   避免明文历史在本地被长期留存，也避免同一浏览器同时扮演双方角色时出现消息重复展示。 */
+
+/* ---------- UI 帮助函数 ---------- */
+const app = document.getElementById("app");
+function setApp(html){ app.innerHTML = html; }
+function escapeHtml(s){
+  return s.replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function renderLog(log){
+  return log.map(e => {
+    const who = e.who === 'me' ? '我' : '对方';
+    const cls = e.who === 'me' ? 'msg mine' : 'msg';
+    return `<div class="${cls}"><div class="meta">${who}</div><div class="msg-text">${escapeHtml(e.text)}</div></div>`;
+  }).join("");
+}
+
+function homeButtonHtml(){
+  return `<div class="home-link"><a href="${location.origin}${location.pathname}">我也想让别人和我加密通话</a></div>`;
+}
+let __linkBoxSeq = 0;
+function linkBoxHtml(url, label){
+  const id = "linkbox_" + (++__linkBoxSeq);
+  return `<div class="link-box">
+      <a href="${url}" id="${id}_a">${label}</a>
+      <div class="link-actions">
+        <button class="copy-btn" id="${id}_btnUrl" type="button">复制链接</button>
+        <button class="copy-btn" id="${id}_btnMd" type="button">复制 Markdown</button>
+        <span class="copy-ok" id="${id}_ok"></span>
+      </div>
+      <p class="hint">链接长度约 ${url.length} 字符</p>
+    </div>`;
+}
+async function copyText(text){
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (e) {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    let ok = false;
+    try { document.execCommand("copy"); ok = true; } catch(e2){ ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
+}
+function bindLinkBoxCopy(url, label){
+  const seq = __linkBoxSeq;
+  const btnUrl = document.getElementById(`linkbox_${seq}_btnUrl`);
+  const btnMd = document.getElementById(`linkbox_${seq}_btnMd`);
+  const ok = document.getElementById(`linkbox_${seq}_ok`);
+  if (!btnUrl || !btnMd) return;
+  const flash = (msg) => { ok.textContent = msg; setTimeout(()=>{ ok.textContent = ""; }, 2000); };
+  btnUrl.onclick = async () => flash(await copyText(url) ? "已复制链接 ✓" : "复制失败，请手动选中链接");
+  btnMd.onclick = async () => flash(await copyText(`[${label}](${url})`) ? "已复制 Markdown ✓" : "复制失败，请手动选中链接");
+}
+
+/* ---------- 主逻辑：按 URL 参数分发四个阶段 ---------- */
+async function init(){
+  const params = new URLSearchParams(location.search);
+  const publicKey = params.get("publicKey");
+  const encryptedKey = params.get("encryptedKey");
+  const encryptedText = params.get("encryptedText");
+
+  try {
+    if (!publicKey && !encryptedKey && !encryptedText) {
+      await stage1();
+    } else if (publicKey && !encryptedKey && !encryptedText) {
+      await stage2(publicKey);
+    } else if (publicKey && encryptedKey && encryptedText) {
+      await stage3(publicKey, encryptedKey, encryptedText);
+    } else if (!publicKey && encryptedKey && encryptedText) {
+      await stage4(encryptedKey, encryptedText);
+    } else {
+      setApp(`<h1>参数不完整</h1><p class="sub">链接缺少必要参数，请检查后重试。</p>${homeButtonHtml()}`);
+    }
+  } catch (err) {
+    console.error(err);
+    setApp(`<h1>出错了</h1><p class="error">${escapeHtml(err.message || String(err))}</p>${homeButtonHtml()}`);
+  }
+}
+
+/* ---- 阶段一：无参数，创建密钥对 ---- */
+async function stage1(){
+  setApp(`<span class="stage-badge">第一步 · 创建身份</span>
+    <h1>创建你的密钥对</h1>
+    <p class="sub">正在生成一对 OpenPGP 密钥（curve25519）。私钥只保存在本浏览器本地，绝不会离开此设备。</p>
+    <div class="loading"><span class="spinner"></span>正在生成密钥…</div>`);
+
+  const {privateKey, publicKey} = await generateKeyPair();
+  const pubHash = await sha256hex(publicKey);
+  savePrivateKey(pubHash, privateKey);
+
+  const pubB64 = bytesToB64url(publicKey);
+  const link = `${location.origin}${location.pathname}?publicKey=${pubB64}`;
+
+  setApp(`<span class="stage-badge">第一步 · 创建身份</span>
+    <h1>密钥对已生成 ✅</h1>
+    <p class="sub">你的私钥已安全保存在本浏览器（localStorage），公钥已编码进下方链接。把链接发给对方，对方打开后即可给你发送加密消息。</p>
+    ${linkBoxHtml(link, "想和我加密通话？点此")}
+    <p class="hint">公钥指纹：<code class="small">${pubHash.slice(0,16)}…</code></p>`);
+  bindLinkBoxCopy(link, "想和我加密通话？点此");
+}
+
+/* ---- 阶段二：收到对方公钥，输入明文并生成对称密钥 ---- */
+async function stage2(publicKeyB64){
+  let pubKeyBytes;
+  try { pubKeyBytes = b64urlToBytes(publicKeyB64); }
+  catch(e){ throw new Error("公钥参数无法解析"); }
+
+  setApp(`<span class="stage-badge">第二步 · 发起对话</span>
+    <h1>给对方发送第一条加密消息</h1>
+    <p class="sub">我们会生成一个随机对称密钥，用<b>对方的公钥</b>加密该密钥，再用它加密你的消息。整个过程都在你的浏览器里完成，服务器不会看到明文。</p>
+    <textarea id="plaintext" rows="4" placeholder="输入要发送的消息…"></textarea>
+    <div id="err" class="error"></div>
+    <button id="go">加密并生成链接</button>
+    ${homeButtonHtml()}`);
+
+  document.getElementById("go").onclick = async () => {
+    const text = document.getElementById("plaintext").value;
+    const errEl = document.getElementById("err");
+    errEl.textContent = "";
+    const btn = document.getElementById("go");
+    btn.disabled = true; btn.textContent = "加密中…";
+
+    try {
+      const rawSymKey = crypto.getRandomValues(new Uint8Array(32));
+      const encryptedKeyBytes = await pgpEncryptBytes(pubKeyBytes, rawSymKey);
+      const encryptedTextBytes = await symEncrypt(rawSymKey, text);
+
+      const keyHash = await sha256hex(encryptedKeyBytes);
+      saveSymKey(keyHash, rawSymKey);
+
+      const encKeyB64 = bytesToB64url(encryptedKeyBytes);
+      const encTextB64 = bytesToB64url(encryptedTextBytes);
+      const link = `${location.origin}${location.pathname}?publicKey=${publicKeyB64}&encryptedKey=${encKeyB64}&encryptedText=${encTextB64}`;
+
+      setApp(`<span class="stage-badge">第二步 · 发起对话</span>
+        <h1>消息已加密 ✅</h1>
+        <div class="msg mine"><div class="meta">我（明文预览，仅你可见，不会被保存）</div><div class="msg-text">${escapeHtml(text)}</div></div>
+        <p class="sub">把下面的链接发给对方，对方打开后用自己的私钥解密出对称密钥，即可读到你的消息。</p>
+        ${linkBoxHtml(link, "想和你加密通话！点此")}
+        ${homeButtonHtml()}`);
+      bindLinkBoxCopy(link, "想和你加密通话！点此");
+    } catch (e) {
+      errEl.textContent = "加密失败：" + (e.message || e);
+      btn.disabled = false; btn.textContent = "加密并生成链接";
+    }
+  };
+}
+
+/* ---- 阶段三：拥有 publicKey+encryptedKey+encryptedText，用本地私钥接收对称密钥 ---- */
+async function stage3(publicKeyB64, encryptedKeyB64, encryptedTextB64){
+  setApp(`<span class="stage-badge">第三步 · 接收密钥</span>
+    <h1>正在解密对方的消息…</h1>
+    <div class="loading"><span class="spinner"></span>正在用本地私钥解密</div>
+    ${homeButtonHtml()}`);
+
+  let pubKeyBytes, encKeyBytes, encTextBytes;
+  try {
+    pubKeyBytes = b64urlToBytes(publicKeyB64);
+    encKeyBytes = b64urlToBytes(encryptedKeyB64);
+    encTextBytes = b64urlToBytes(encryptedTextB64);
+  } catch(e){ throw new Error("链接参数无法解析"); }
+
+  const pubHash = await sha256hex(pubKeyBytes);
+  const privKeyBytes = loadPrivateKey(pubHash);
+
+  if (!privKeyBytes) {
+    setApp(`<span class="stage-badge">第三步 · 接收密钥</span>
+      <h1>找不到对应的私钥</h1>
+      <p class="sub">这个公钥对应的私钥不在本浏览器中，请用最初创建密钥对的那台设备 / 浏览器打开此链接。</p>
+      ${homeButtonHtml()}`);
+    return;
+  }
+
+  const rawSymKey = await pgpDecryptBytes(privKeyBytes, encKeyBytes);
+  const keyHash = await sha256hex(encKeyBytes);
+  saveSymKey(keyHash, rawSymKey);
+
+  const plaintext = await symDecrypt(rawSymKey, encTextBytes);
+  const log = [{who:"them", text: plaintext}];
+
+  renderChatUI(keyHash, rawSymKey, log, null, encryptedKeyB64,
+    "对称密钥已接收 ✅ 之后无需再依赖公钥即可继续加密对话。");
+}
+
+/* ---- 阶段四：仅有 encryptedKey+encryptedText，持续加密对话 ---- */
+async function stage4(encryptedKeyB64, encryptedTextB64){
+  setApp(`<span class="stage-badge">加密通话</span>
+    <h1>正在打开加密对话…</h1>
+    <div class="loading"><span class="spinner"></span>正在解密</div>
+    ${homeButtonHtml()}`);
+
+  let encKeyBytes, encTextBytes;
+  try {
+    encKeyBytes = b64urlToBytes(encryptedKeyB64);
+    encTextBytes = b64urlToBytes(encryptedTextB64);
+  } catch(e){ throw new Error("链接参数无法解析"); }
+
+  const keyHash = await sha256hex(encKeyBytes);
+  const rawSymKey = loadSymKey(keyHash);
+
+  if (!rawSymKey) {
+    setApp(`<span class="stage-badge">加密通话</span>
+      <h1>找不到对称密钥</h1>
+      <p class="sub">本浏览器还没有这段对话的对称密钥。请先通过完整流程（含 publicKey 的链接）建立对话，再使用此链接。</p>
+      ${homeButtonHtml()}`);
+    return;
+  }
+
+  let plaintext = null, decryptErr = null;
+  try { plaintext = await symDecrypt(rawSymKey, encTextBytes); }
+  catch(e){ decryptErr = e; }
+
+  const log = plaintext !== null ? [{who:"them", text: plaintext}] : [];
+
+  renderChatUI(keyHash, rawSymKey, log, decryptErr, encryptedKeyB64, null);
+}
+
+function renderChatUI(keyHash, rawSymKey, log, decryptErr, encryptedKeyB64, note){
+  setApp(`<span class="stage-badge">加密通话</span>
+    <h1>我们的加密通话</h1>
+    ${note ? `<p class="sub">${note}</p>` : ""}
+    ${decryptErr ? `<p class="error">最新消息解密失败：${escapeHtml(decryptErr.message||String(decryptErr))}</p>` : ""}
+    <div id="log">${renderLog(log)}</div>
+    <textarea id="reply" rows="3" placeholder="输入回复…" style="margin-top:14px"></textarea>
+    <div id="err" class="error"></div>
+    <button id="send">加密并生成回复链接</button>
+    ${homeButtonHtml()}`);
+
+  document.getElementById("send").onclick = async () => {
+    const text = document.getElementById("reply").value;
+    const errEl = document.getElementById("err");
+    errEl.textContent = "";
+    const btn = document.getElementById("send");
+    btn.disabled = true; btn.textContent = "加密中…";
+
+    try {
+      const newEncTextBytes = await symEncrypt(rawSymKey, text);
+      const newLog = log.concat([{who:"me", text}]);
+      const encTextB64 = bytesToB64url(newEncTextBytes);
+      const link = `${location.origin}${location.pathname}?encryptedKey=${encryptedKeyB64}&encryptedText=${encTextB64}`;
+
+      setApp(`<span class="stage-badge">加密通话</span>
+        <h1>回复已加密 ✅</h1>
+        ${renderLog(newLog)}
+        ${linkBoxHtml(link, "我们的加密通话。点此")}
+        <p class="hint">把这个链接发给对方，继续对话</p>
+        ${homeButtonHtml()}`);
+      bindLinkBoxCopy(link, "我们的加密通话。点此");
+    } catch(e){
+      errEl.textContent = "加密失败：" + (e.message || e);
+      btn.disabled = false; btn.textContent = "加密并生成回复链接";
+    }
+  };
+}
+
+function waitForOpenpgpAndInit(triesLeft){
+  if (typeof openpgp !== "undefined") { init(); return; }
+  if (window.__openpgpLoadFailed || triesLeft <= 0) {
+    const isHome = !location.search;
+    setApp(`<h1>无法加载 OpenPGP.js</h1>
+      <p class="sub">CDN 脚本加载失败，可能是网络限制或浏览器扩展拦截了 unpkg.com / cdn.jsdelivr.net。请检查网络连接，或尝试关闭广告拦截器后刷新页面。</p>
+      ${isHome ? "" : homeButtonHtml()}`);
+    return;
+  }
+  setTimeout(() => waitForOpenpgpAndInit(triesLeft - 1), 200);
+}
+window.addEventListener("DOMContentLoaded", () => {
+  waitForOpenpgpAndInit(25); // 最多等待约 5 秒（含 CDN 回退）
+});
+</script>
+</body>
+</html>
